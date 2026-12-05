@@ -1,0 +1,100 @@
+diff --git a/impls/main.py b/impls/main.py
+--- a/impls/main.py
++++ b/impls/main.py
+@@ -30,6 +30,8 @@
+ flags.DEFINE_integer('log_interval', 5000, 'Logging interval.')
+ flags.DEFINE_integer('eval_interval', 100000, 'Evaluation interval.')
+ flags.DEFINE_integer('save_interval', 1000000, 'Saving interval.')
++flags.DEFINE_integer('data_parallel_devices', 1, 'Local devices sharing the global CRL training batch.', lower_bound=1)
++flags.DEFINE_integer('benchmark_updates', 0, 'Timed updates after warmup; zero runs normal training.', lower_bound=0)
+ 
+ flags.DEFINE_integer('eval_tasks', None, 'Number of tasks to evaluate (None for all).')
+ flags.DEFINE_integer('eval_episodes', 20, 'Number of episodes for each task.')
+@@ -43,6 +45,11 @@
+ 
+ 
+ def main(_):
++    if FLAGS.benchmark_updates:
++        from ogbench_parallel import BENCHMARK_WARMUP
++
++        FLAGS.train_steps = BENCHMARK_WARMUP + FLAGS.benchmark_updates
++
+     # Set up logger.
+     exp_name = get_exp_name(FLAGS.seed)
+     setup_wandb(project='OGBench', group=FLAGS.run_group, name=exp_name)
+@@ -85,6 +92,33 @@
+     # Restore agent.
+     if FLAGS.restore_path is not None:
+         agent = restore_agent(agent, FLAGS.restore_path, FLAGS.restore_epoch)
++
++    parallel = None
++    if FLAGS.data_parallel_devices > 1:
++        from ogbench_parallel import DataParallelCRL
++
++        if config['agent_name'] != 'crl':
++            raise ValueError('Multi-device training is supported for CRL')
++        devices = jax.local_devices()
++        if len(devices) != FLAGS.data_parallel_devices:
++            raise ValueError(f'Expected {FLAGS.data_parallel_devices} visible devices; JAX found {devices}')
++        parallel = DataParallelCRL(devices, config['batch_size'])
++        agent = parallel.place_agent(agent)
++        print(f'CRL data parallel devices: {devices}; global batch: {config["batch_size"]}', flush=True)
++    else:
++        devices = jax.local_devices()[:1]
++    update = parallel.update if parallel is not None else type(agent).update
++
++    if FLAGS.benchmark_updates:
++        from ogbench_parallel import benchmark_updates
++
++        result = benchmark_updates(agent, update, train_dataset.sample, config['batch_size'], FLAGS.benchmark_updates)
++        result.update(devices=[str(device) for device in devices], device_count=len(devices),
++                      global_batch_size=config['batch_size'], residual_depth=config.get('residual_depth', 0))
++        with open(os.path.join(FLAGS.save_dir, 'throughput.json'), 'w') as f:
++            json.dump(result, f, indent=2)
++        print(json.dumps(result, indent=2), flush=True)
++        return
+ 
+     # Train agent.
+     train_logger = CsvLogger(os.path.join(FLAGS.save_dir, 'train.csv'))
+@@ -94,14 +128,17 @@
+     for i in tqdm.tqdm(range(1, FLAGS.train_steps + 1), smoothing=0.1, dynamic_ncols=True):
+         # Update agent.
+         batch = train_dataset.sample(config['batch_size'])
+-        agent, update_info = agent.update(batch)
++        agent, update_info = update(agent, batch)
+ 
+         # Log metrics.
+         if i % FLAGS.log_interval == 0:
+             train_metrics = {f'training/{k}': v for k, v in update_info.items()}
+             if val_dataset is not None:
+                 val_batch = val_dataset.sample(config['batch_size'])
+-                _, val_info = agent.total_loss(val_batch, grad_params=None)
++                if parallel is None:
++                    _, val_info = agent.total_loss(val_batch, grad_params=None)
++                else:
++                    val_info = parallel.validation(agent, val_batch)
+                 train_metrics.update({f'validation/{k}': v for k, v in val_info.items()})
+             train_metrics['time/epoch_time'] = (time.time() - last_time) / FLAGS.log_interval
+             train_metrics['time/total_time'] = time.time() - first_time
+@@ -111,7 +148,10 @@
+ 
+         # Evaluate agent.
+         if i == 1 or i % FLAGS.eval_interval == 0:
+-            if FLAGS.eval_on_cpu:
++            if parallel is not None:
++                eval_device = jax.devices('cpu')[0] if FLAGS.eval_on_cpu else devices[0]
++                eval_agent = parallel.on_device(agent, eval_device)
++            elif FLAGS.eval_on_cpu:
+                 eval_agent = jax.device_put(agent, device=jax.devices('cpu')[0])
+             else:
+                 eval_agent = agent
+@@ -153,7 +193,8 @@
+ 
+         # Save agent.
+         if i % FLAGS.save_interval == 0:
+-            save_agent(agent, FLAGS.save_dir, i)
++            saved_agent = parallel.on_device(agent, devices[0]) if parallel is not None else agent
++            save_agent(saved_agent, FLAGS.save_dir, i)
+ 
+     train_logger.close()
+     eval_logger.close()

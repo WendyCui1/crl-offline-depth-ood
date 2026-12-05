@@ -48,16 +48,18 @@ def training_command(critics, depth, output, smoke, pilot=False):
     ]
 
 
-def ogbench_training_command(depth, output, smoke):
+def ogbench_training_command(depth, output, smoke, devices_per_job=1, benchmark_updates=0):
     architecture = [f'--agent.residual_depth={depth}'] if depth else []
     budget = ['--train_steps=200000', '--save_interval=200000', '--eval_episodes=50']
     if smoke:
         budget = ['--train_steps=2', '--eval_interval=2', '--log_interval=2', '--save_interval=2',
                   '--eval_tasks=1', '--eval_episodes=1', '--agent.batch_size=16']
+    devices = [f'--data_parallel_devices={devices_per_job}'] if devices_per_job > 1 else []
+    benchmark = [f'--benchmark_updates={benchmark_updates}'] if benchmark_updates else []
     return [
         sys.executable, '-u', 'main.py', f'--env_name={ENV_NAME}', '--seed=0',
         '--agent=agents/crl.py', '--agent.alpha=0.1', '--agent.discount=0.995', *architecture,
-        f'--run_group=k2-d{depth}', f'--save_dir={output}', '--video_episodes=0', *budget,
+        f'--run_group=k2-d{depth}', f'--save_dir={output}', '--video_episodes=0', *budget, *devices, *benchmark,
     ]
 
 
@@ -65,7 +67,11 @@ def main():
     parser = argparse.ArgumentParser(description='Run Scaling CRL (1 critic) or OGBench CRL (2 critics).')
     parser.add_argument('--critics', choices=(1, 2), type=int)
     parser.add_argument('--depths', choices=(0, *DEPTHS), type=int, nargs='+')
-    parser.add_argument('--gpus', help='Comma-separated CUDA GPU identifiers, one for each depth.')
+    parser.add_argument('--gpus', help='Comma-separated CUDA GPU identifiers, grouped in job order.')
+    parser.add_argument('--devices-per-job', type=int, default=1,
+                        help='Number of GPUs training each OGBench job together.')
+    parser.add_argument('--benchmark-updates', type=int, default=0,
+                        help='Time this many OGBench updates after warmup, without evaluation.')
     parser.add_argument('--dataset-dir', type=Path, default=Path.home() / '.ogbench' / 'data')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--plan', action='store_true', help='Print the commands without creating output or running them.')
@@ -85,19 +91,28 @@ def main():
         parser.error('--ogbench uses two critics')
     if critics is None or (args.pilot and critics != 1):
         parser.error('specify --critics 1 or 2, or use --ogbench; --pilot uses --critics 1')
+    if args.devices_per_job < 1 or args.benchmark_updates < 0:
+        parser.error('--devices-per-job must be positive and --benchmark-updates must be nonnegative')
+    if not args.ogbench and (args.devices_per_job != 1 or args.benchmark_updates):
+        parser.error('multi-GPU training and benchmarking require --ogbench')
+    if args.smoke and args.benchmark_updates:
+        parser.error('--smoke and --benchmark-updates are mutually exclusive')
 
     if len(set(depths)) != len(depths):
         parser.error('--depths must not contain duplicates')
     gpu_ids = (args.gpus or os.environ.get('CUDA_VISIBLE_DEVICES') or '0,1,2,3,4').split(',')
-    if args.cpu and (not args.smoke or len(depths) != 1 or args.gpus):
+    if args.cpu and (not args.smoke or len(depths) != 1 or args.gpus or args.devices_per_job != 1):
         parser.error('--cpu requires --smoke and a single depth, with no --gpus')
-    if not args.cpu and (len(gpu_ids) < len(depths) or len(set(gpu_ids)) != len(gpu_ids)
+    required_gpus = len(depths) * args.devices_per_job
+    if not args.cpu and (len(gpu_ids) < required_gpus or len(set(gpu_ids)) != len(gpu_ids)
                          or any(not gpu or gpu != gpu.strip() for gpu in gpu_ids)):
-        parser.error('provide at least one distinct GPU identifier for each requested depth')
+        parser.error(f'provide at least {required_gpus} distinct GPU identifiers for these jobs')
 
     mode = 'ogbench-200k' if args.ogbench else 'pilot' if args.pilot else 'full'
     if args.smoke:
         mode = 'ogbench-smoke' if args.ogbench else 'smoke'
+    if args.benchmark_updates:
+        mode = f'ogbench-benchmark-{args.devices_per_job}gpu'
     output_root = (args.output or ROOT / 'runs' / mode).resolve()
     dataset_dir = args.dataset_dir.expanduser().resolve()
     impls = OGBENCH_IMPLS if args.ogbench else IMPLS
@@ -105,7 +120,7 @@ def main():
     for index, depth in enumerate(depths):
         output = output_root / f'k{critics}-d{depth}'
         if args.ogbench:
-            command = ogbench_training_command(depth, output, args.smoke)
+            command = ogbench_training_command(depth, output, args.smoke, args.devices_per_job, args.benchmark_updates)
         else:
             command = training_command(critics, depth, output, args.smoke, args.pilot)
         settings = {
@@ -115,7 +130,8 @@ def main():
             'PYTHONPATH': str(ROOT),
         }
         if not args.cpu:
-            settings['CUDA_VISIBLE_DEVICES'] = gpu_ids[index]
+            offset = index * args.devices_per_job
+            settings['CUDA_VISIBLE_DEVICES'] = ','.join(gpu_ids[offset:offset + args.devices_per_job])
         print(f'{output.name}  {shlex.join([*(f"{k}={v}" for k, v in settings.items()), *command])}', flush=True)
         jobs.append((output, settings, command))
     if args.plan:
@@ -124,6 +140,8 @@ def main():
     if not (impls / 'main.py').is_file():
         setup = 'bash scripts/prepare.sh --ogbench' if args.ogbench else 'bash scripts/prepare.sh'
         parser.error(f'prepare OGBench first with {setup}')
+    if (args.devices_per_job > 1 or args.benchmark_updates) and 'data_parallel_devices' not in (impls / 'main.py').read_text():
+        parser.error('refresh the prepared OGBench source with bash scripts/prepare.sh --ogbench')
     for name in (f'{ENV_NAME}.npz', f'{ENV_NAME}-val.npz'):
         if not (dataset_dir / name).is_file():
             parser.error(f'Missing dataset {dataset_dir / name}. Stage the train and validation files before launching.')

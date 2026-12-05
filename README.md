@@ -6,6 +6,8 @@
 
 在 `antmaze-giant-navigate-v0` 上，用种子 `0` 比较 OGBench 原版 MLP 与加入 4、16、64 层 Scaling CRL 残差块的版本。四个作业各训练 20 万次梯度更新，保留原版双 critic 与 DDPG+BC。 [设置核对与运行说明](experiments/04-ogbench-crl-200k.md)
 
+64 层作业支持用同一台机器的多张 GPU 训练，并可先做短时间吞吐比较。 [多卡运行与测速](experiments/04-ogbench-crl-200k.md#在同一台机器上加速单个-64-层作业)
+
 ## 初步实验 1 · 复现图 18 左图
 
 在 OGBench 的 `antmaze-giant-navigate-v0` 上，使用 Wang 等人生成图 18 的原始离线 CRL 代码和配置，比较深度 **4、8、16、32、64** 在图示 **0–100 万步**内的成功率。每个深度沿用作者对应的配置和种子，不调整超参数。复现基线用于确认深度与成功率的关系。检验 OOD 假设还需要测量动作价值高估，并观察抑制高估后深层与浅层模型的成功率差距是否缩小。 [论文附录 A.8](https://arxiv.org/html/2503.14858v5)

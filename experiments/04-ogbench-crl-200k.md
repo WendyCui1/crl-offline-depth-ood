@@ -19,7 +19,7 @@ OGBench Table 2 给 `antmaze-giant-navigate-v0` 的 CRL 报告 **16% ± 3%**。�
 
 ## 实验 1 · 原版基线
 
-直接走 `main.py --agent=agents/crl.py` 的原生三层 MLP 和损失。运行封装将训练预算与最终 checkpoint 降到 20 万次更新，设种子 `0`，指定缓存路径，关闭 W&B 同步和额外视频回合。原版的训练循环与评估代码保持原样。
+直接走 `main.py --agent=agents/crl.py` 的原生三层 MLP 和损失。运行封装将训练预算与最终 checkpoint 降到 20 万次更新，设种子 `0`，指定缓存路径，关闭 W&B 同步和额外视频回合。默认的单卡作业调用原版更新与评估逻辑。
 
 ## 实验 2 · 原版 MLP 加残差块
 
@@ -47,3 +47,23 @@ python plot_results.py runs/ogbench-200k --ogbench
 默认只跑原版基线，可以先检查它在 10 万和 20 万步的成功率。余下的残差档位可用 `--depths` 按需选择，例如先跑 `--depths 4 16 --gpus 1,2`，再单独启动 64 层。每个作业独占一张卡。`--plan` 打印实际命令。`--smoke --depths 0 --gpus 0` 可以先检查安装和数据路径，使用两次更新、batch 16 和一次评估回合，单独保存到 `runs/ogbench-smoke/`。
 
 正式输出目录中的 `k2-d0/` 是基线，`k2-d4/`、`k2-d16/`、`k2-d64/` 是残差组。每组保存实际配置、训练和评估 CSV 及 `params_200000.pkl`。汇总生成 `success.png` 和 `final_success.csv`。
+
+## 在同一台机器上加速单个 64 层作业
+
+更新仓库后重跑 `bash scripts/prepare.sh --ogbench`。已有 `.ogbench-200k/` 的节点可以在内网直接应用新增补丁。`--devices-per-job` 让选定的 GPU 训练同一个模型。每张卡复制模型和 Adam 状态，分到全局 batch 1024 的一部分。原有对比损失仍在同一批 1024 个样本上配对，actor 的 Q 归一化仍用整个 batch。JAX 在分片计算中处理所需的跨卡通信。 [JAX JIT 分片说明](https://docs.jax.dev/en/latest/_autosummary/jax.jit.html)
+
+先顺序测速，避免其他作业干扰。以下三个作业各预热 50 次，之后同步计时 2,000 次；保持正式模型和 batch，跳过评估及 checkpoint 保存。
+
+```bash
+python run.py --ogbench --depths 64 --gpus 0 --benchmark-updates 2000 --dataset-dir data
+python run.py --ogbench --depths 64 --gpus 0,1 --devices-per-job 2 --benchmark-updates 2000 --dataset-dir data
+python run.py --ogbench --depths 64 --gpus 0,1,2,3 --devices-per-job 4 --benchmark-updates 2000 --dataset-dir data
+```
+
+`runs/ogbench-benchmark-*gpu/` 内的 `throughput.json` 记录实际设备、首次更新（含编译）时间和预热后的 `updates_per_second`。如果 4 卡仍有明显收益，可再用 `--gpus 0,1,2,3,4,5,6,7 --devices-per-job 8` 测速。用 `200000 ÷ updates_per_second` 估算正式训练时间，再加首次编译和 CPU 评估的时间。
+
+若测速显示 4 卡合适，正式训练使用以下命令。`--devices-per-job 4` 会把卡号 `0,1,2,3` 交给一个 64 层作业。正式作业仍在 20 万步保存可单卡读取的 checkpoint。
+
+```bash
+python run.py --ogbench --depths 64 --gpus 0,1,2,3 --devices-per-job 4 --dataset-dir data
+```
