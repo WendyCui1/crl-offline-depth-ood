@@ -6,7 +6,15 @@
 
 在 OGBench 的 `antmaze-giant-navigate-v0` 上，使用 Wang 等人生成图 18 的原始离线 CRL 代码和配置，比较深度 **4、8、16、32、64** 在图示 **0–100 万步**内的成功率。每个深度沿用作者对应的配置和种子，不调整超参数。复现基线用于确认深度与成功率的关系。检验 OOD 假设还需要测量动作价值高估，并观察抑制高估后深层与浅层模型的成功率差距是否缩小。 [论文附录 A.8](https://arxiv.org/html/2503.14858v5)
 
-**状态：等待作者的离线训练入口和运行配置。** 已核查作者公开代码及结果目录。当前没有训练结果。 [复现记录](experiments/01-figure-18-left.md)
+作者用于图 18 的离线训练入口和配置仍待确认。 [复现记录](experiments/01-figure-18-left.md)
+
+## 两篇论文的离线深度实验
+
+在 `antmaze-giant-navigate-v0` 上，用种子 **0** 跑两组各五档深度，共 **10 个**独立作业。Scaling CRL 组使用作者的四层残差块、单 critic、InfoNCE 和带熵项的 actor 更新，BC 项为零。OGBench 组使用原生 MLP、两个 critic、对比二元交叉熵和 DDPG+BC，actor 取 `min(Q₁, Q₂)`。
+
+两台 H100 节点可以各跑一组，每档深度用一张卡。两组相对上游的差异、内网安装和运行命令见 [实验说明](experiments/02-critic-count-depth.md)。
+
+当前先跑 [4 层与 64 层短跑](experiments/03-depth-pilot.md)，再用两组 checkpoint 做 OOD 动作的配对评估。短跑只用 Scaling CRL 无 BC 版本，共 40 万次更新。
 
 ## 已有线索 · D4RL 迷宫轨迹
 

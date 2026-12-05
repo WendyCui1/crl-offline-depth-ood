@@ -1,0 +1,123 @@
+diff --git a/impls/main.py b/impls/main.py
+index 3660e03..37919af 100644
+--- a/impls/main.py
++++ b/impls/main.py
+@@ -38,6 +38,10 @@ flags.DEFINE_float('eval_gaussian', None, 'Action Gaussian noise for evaluation.
+ flags.DEFINE_integer('video_episodes', 1, 'Number of video episodes for each task.')
+ flags.DEFINE_integer('video_frame_skip', 3, 'Frame skip for videos.')
+ flags.DEFINE_integer('eval_on_cpu', 1, 'Whether to evaluate on CPU.')
++flags.DEFINE_bool('eval_at_start', True, 'Evaluate after the first gradient update.')
++flags.DEFINE_integer('paired_eval_seed', None, 'Optional common evaluation seed for all checkpoints and models.')
++flags.DEFINE_integer('early_eval_episodes', None, 'Episodes per goal during early pilot evaluations.')
++flags.DEFINE_integer('early_eval_steps', 0, 'Last update using the early evaluation episode count.')
+ 
+ config_flags.DEFINE_config_file('agent', 'agents/gciql.py', lock_config=False)
+ 
+@@ -57,14 +61,24 @@ def main(_):
+     config = FLAGS.agent
+     env, train_dataset, val_dataset = make_env_and_datasets(FLAGS.env_name, frame_stack=config['frame_stack'])
+ 
+-    dataset_class = {
+-        'GCDataset': GCDataset,
+-        'HGCDataset': HGCDataset,
+-    }[config['dataset_class']]
++    if config['agent_name'] == 'scaling_crl':
++        from scaling_crl import ScalingCRLAgent, ScalingGCDataset
++
++        agent_class, dataset_class = ScalingCRLAgent, ScalingGCDataset
++    else:
++        agent_class = agents[config['agent_name']]
++        dataset_class = {
++            'GCDataset': GCDataset,
++            'HGCDataset': HGCDataset,
++        }[config['dataset_class']]
+     train_dataset = dataset_class(Dataset.create(**train_dataset), config)
+     if val_dataset is not None:
+         val_dataset = dataset_class(Dataset.create(**val_dataset), config)
+ 
++    # Seed Gymnasium's environment and action-space RNGs as well as NumPy and JAX.
++    env.action_space.seed(FLAGS.seed)
++    env.reset(seed=FLAGS.seed)
++
+     # Initialize agent.
+     random.seed(FLAGS.seed)
+     np.random.seed(FLAGS.seed)
+@@ -74,7 +88,6 @@ def main(_):
+         # Fill with the maximum action to let the agent know the action space size.
+         example_batch['actions'] = np.full_like(example_batch['actions'], env.action_space.n - 1)
+ 
+-    agent_class = agents[config['agent_name']]
+     agent = agent_class.create(
+         FLAGS.seed,
+         example_batch['observations'],
+@@ -110,7 +123,11 @@ def main(_):
+             train_logger.log(train_metrics, step=i)
+ 
+         # Evaluate agent.
+-        if i == 1 or i % FLAGS.eval_interval == 0:
++        if (i == 1 and FLAGS.eval_at_start) or i % FLAGS.eval_interval == 0:
++            eval_rng = np.random.get_state() if FLAGS.paired_eval_seed is not None else None
++            eval_episodes = FLAGS.eval_episodes
++            if FLAGS.early_eval_episodes is not None and i <= FLAGS.early_eval_steps:
++                eval_episodes = FLAGS.early_eval_episodes
+             if FLAGS.eval_on_cpu:
+                 eval_agent = jax.device_put(agent, device=jax.devices('cpu')[0])
+             else:
+@@ -122,12 +139,17 @@ def main(_):
+             num_tasks = FLAGS.eval_tasks if FLAGS.eval_tasks is not None else len(task_infos)
+             for task_id in tqdm.trange(1, num_tasks + 1):
+                 task_name = task_infos[task_id - 1]['task_name']
++                if eval_rng is not None:
++                    task_seed = FLAGS.paired_eval_seed + task_id
++                    np.random.seed(task_seed)
++                    env.action_space.seed(task_seed)
++                    env.reset(seed=task_seed, options=dict(task_id=task_id))
+                 eval_info, trajs, cur_renders = evaluate(
+                     agent=eval_agent,
+                     env=env,
+                     task_id=task_id,
+                     config=config,
+-                    num_eval_episodes=FLAGS.eval_episodes,
++                    num_eval_episodes=eval_episodes,
+                     num_video_episodes=FLAGS.video_episodes,
+                     video_frame_skip=FLAGS.video_frame_skip,
+                     eval_temperature=FLAGS.eval_temperature,
+@@ -141,6 +163,9 @@ def main(_):
+                 for k, v in eval_info.items():
+                     if k in metric_names:
+                         overall_metrics[k].append(v)
++            if eval_rng is not None:
++                np.random.set_state(eval_rng)
++                eval_metrics['evaluation/episodes_per_goal'] = eval_episodes
+             for k, v in overall_metrics.items():
+                 eval_metrics[f'evaluation/overall_{k}'] = np.mean(v)
+ 
+diff --git a/impls/utils/env_utils.py b/impls/utils/env_utils.py
+index 6b17e11..0b2f4e0 100644
+--- a/impls/utils/env_utils.py
++++ b/impls/utils/env_utils.py
+@@ -87,7 +87,10 @@ def make_env_and_datasets(dataset_name, frame_stack=None):
+         A tuple of the environment, training dataset, and validation dataset.
+     """
+     # Use compact dataset to save memory.
+-    env, train_dataset, val_dataset = ogbench.make_env_and_datasets(dataset_name, compact_dataset=True)
++    dataset_dir = os.environ.get('OGBENCH_DATASET_DIR', ogbench.utils.DEFAULT_DATASET_DIR)
++    env, train_dataset, val_dataset = ogbench.make_env_and_datasets(
++        dataset_name, compact_dataset=True, dataset_dir=dataset_dir
++    )
+     train_dataset = Dataset.create(**train_dataset)
+     val_dataset = Dataset.create(**val_dataset)
+ 
+diff --git a/impls/utils/log_utils.py b/impls/utils/log_utils.py
+index 9c421dd..cc72095 100644
+--- a/impls/utils/log_utils.py
++++ b/impls/utils/log_utils.py
+@@ -82,7 +82,7 @@ def setup_wandb(
+             start_method='thread',
+             _disable_stats=False,
+         ),
+-        mode=mode,
++        mode=os.environ.get('WANDB_MODE', mode),
+         save_code=True,
+     )
+ 

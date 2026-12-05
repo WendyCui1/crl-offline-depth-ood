@@ -1,0 +1,15 @@
+jax==0.4.38
+flax==0.10.4
+optax==0.2.4
+chex==0.1.89
+distrax==0.1.5
+tensorflow-probability==0.25.0
+numpy==1.26.4
+scipy==1.13.1
+mujoco==3.3.7
+dm-control==1.0.34
+gymnasium==1.2.1
+ml-collections==1.0.0
+wandb==0.19.11
+tqdm==4.67.1
+matplotlib==3.10.1
