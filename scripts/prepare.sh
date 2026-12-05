@@ -5,6 +5,10 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 upstream="$root/.ogbench"
 revision=6eda27402c69681cfe584cc9f3a3fe2a24ec9163
 patch_file="$root/patches/ogbench-depth-crl.patch"
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != '--ogbench' ) ]]; then
+    echo 'Usage: bash scripts/prepare.sh [--ogbench]' >&2
+    exit 2
+fi
 
 if [[ ! -d "$upstream/.git" ]]; then
     git init "$upstream"
@@ -17,6 +21,24 @@ fi
 if [[ $(git -C "$upstream" rev-parse HEAD) != "$revision" ]]; then
     echo "Unexpected OGBench revision in $upstream. Expected $revision." >&2
     exit 1
+fi
+
+if [[ ${1:-} == '--ogbench' ]]; then
+    target="$root/.ogbench-200k"
+    patch_file="$root/patches/ogbench-200k.patch"
+    if [[ -d "$target" ]]; then
+        git -C "$root" apply --reverse --check --directory=.ogbench-200k "$patch_file"
+        echo 'OGBench 200k source is already prepared.'
+        exit 0
+    fi
+    staging=$(mktemp -d "$root/.ogbench-export.XXXXXX")
+    trap 'rm -rf -- "$staging"' EXIT
+    git -C "$upstream" archive "$revision" | tar -xf - -C "$staging"
+    git -C "$root" apply --check --directory="${staging##*/}" "$patch_file"
+    git -C "$root" apply --directory="${staging##*/}" "$patch_file"
+    mv "$staging" "$target"
+    echo 'Prepared OGBench 200k source from the pinned upstream commit.'
+    exit 0
 fi
 
 if git -C "$upstream" apply --reverse --check "$patch_file" 2>/dev/null; then

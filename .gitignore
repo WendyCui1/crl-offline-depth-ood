@@ -1,4 +1,6 @@
 /.ogbench/
+/.ogbench-200k/
+/.ogbench-export.*/
 /.venv/
 /runs/
 /data/

@@ -1,0 +1,147 @@
+diff --git a/impls/agents/crl.py b/impls/agents/crl.py
+--- a/impls/agents/crl.py
++++ b/impls/agents/crl.py
+@@ -200,6 +200,11 @@
+             ex_actions: Example batch of actions. In discrete-action MDPs, this should contain the maximum action value.
+             config: Configuration dictionary.
+         """
++        residual_depth = config.get('residual_depth', 0)
++        if residual_depth < 0 or residual_depth % 4:
++            raise ValueError('residual_depth must be zero or a positive multiple of four')
++        if residual_depth and (config['discrete'] or config['actor_loss'] != 'ddpgbc'):
++            raise ValueError('Residual blocks are available for continuous DDPG+BC CRL')
+         rng = jax.random.PRNGKey(seed)
+         rng, init_rng = jax.random.split(rng, 2)
+ 
+@@ -239,6 +244,7 @@
+                 layer_norm=config['layer_norm'],
+                 ensemble=True,
+                 value_exp=False,
++                residual_depth=residual_depth,
+                 state_encoder=encoders.get('critic_state'),
+                 goal_encoder=encoders.get('critic_goal'),
+             )
+@@ -268,6 +274,7 @@
+                 state_dependent_std=False,
+                 const_std=config['const_std'],
+                 gc_encoder=encoders.get('actor'),
++                residual_depth=residual_depth,
+             )
+ 
+         network_info = dict(
+@@ -299,6 +306,7 @@
+             actor_hidden_dims=(512, 512, 512),  # Actor network hidden dimensions.
+             value_hidden_dims=(512, 512, 512),  # Value network hidden dimensions.
+             latent_dim=512,  # Latent dimension for phi and psi.
++            residual_depth=0,  # Number of Dense layers added inside Scaling CRL residual blocks.
+             layer_norm=True,  # Whether to use layer normalization.
+             discount=0.99,  # Discount factor.
+             actor_loss='ddpgbc',  # Actor loss type ('awr' or 'ddpgbc').
+diff --git a/impls/utils/env_utils.py b/impls/utils/env_utils.py
+--- a/impls/utils/env_utils.py
++++ b/impls/utils/env_utils.py
+@@ -87,7 +87,10 @@
+         A tuple of the environment, training dataset, and validation dataset.
+     """
+     # Use compact dataset to save memory.
+-    env, train_dataset, val_dataset = ogbench.make_env_and_datasets(dataset_name, compact_dataset=True)
++    dataset_dir = os.environ.get('OGBENCH_DATASET_DIR', ogbench.utils.DEFAULT_DATASET_DIR)
++    env, train_dataset, val_dataset = ogbench.make_env_and_datasets(
++        dataset_name, compact_dataset=True, dataset_dir=dataset_dir
++    )
+     train_dataset = Dataset.create(**train_dataset)
+     val_dataset = Dataset.create(**val_dataset)
+ 
+diff --git a/impls/utils/log_utils.py b/impls/utils/log_utils.py
+--- a/impls/utils/log_utils.py
++++ b/impls/utils/log_utils.py
+@@ -82,7 +82,7 @@
+             start_method='thread',
+             _disable_stats=False,
+         ),
+-        mode=mode,
++        mode=os.environ.get('WANDB_MODE', mode),
+         save_code=True,
+     )
+ 
+diff --git a/impls/utils/networks.py b/impls/utils/networks.py
+--- a/impls/utils/networks.py
++++ b/impls/utils/networks.py
+@@ -32,6 +32,25 @@
+         return x
+ 
+ 
++class ScalingResidualStack(nn.Module):
++    """Four Dense/LayerNorm/Swish layers per Scaling CRL residual block."""
++
++    depth: int
++
++    @nn.compact
++    def __call__(self, x):
++        width = x.shape[-1]
++        kernel_init = nn.initializers.lecun_uniform()
++        for block in range(self.depth // 4):
++            residual = x
++            for layer in range(4):
++                name = f'block_{block}_{layer}'
++                residual = nn.Dense(width, kernel_init=kernel_init, name=name)(residual)
++                residual = nn.swish(nn.LayerNorm(name=f'{name}_norm')(residual))
++            x = x + residual
++        return x
++
++
+ class MLP(nn.Module):
+     """Multi-layer perceptron.
+ 
+@@ -48,15 +67,20 @@
+     activate_final: bool = False
+     kernel_init: Any = default_init()
+     layer_norm: bool = False
++    residual_depth: int = 0
+ 
+     @nn.compact
+     def __call__(self, x):
+         for i, size in enumerate(self.hidden_dims):
++            if self.residual_depth and i + 1 == len(self.hidden_dims) and not self.activate_final:
++                x = ScalingResidualStack(self.residual_depth, name='scaling_residual')(x)
+             x = nn.Dense(size, kernel_init=self.kernel_init)(x)
+             if i + 1 < len(self.hidden_dims) or self.activate_final:
+                 x = self.activations(x)
+                 if self.layer_norm:
+                     x = nn.LayerNorm()(x)
++        if self.residual_depth and self.activate_final:
++            x = ScalingResidualStack(self.residual_depth, name='scaling_residual')(x)
+         return x
+ 
+ 
+@@ -164,9 +188,10 @@
+     const_std: bool = True
+     final_fc_init_scale: float = 1e-2
+     gc_encoder: nn.Module = None
++    residual_depth: int = 0
+ 
+     def setup(self):
+-        self.actor_net = MLP(self.hidden_dims, activate_final=True)
++        self.actor_net = MLP(self.hidden_dims, activate_final=True, residual_depth=self.residual_depth)
+         self.mean_net = nn.Dense(self.action_dim, kernel_init=default_init(self.final_fc_init_scale))
+         if self.state_dependent_std:
+             self.log_std_net = nn.Dense(self.action_dim, kernel_init=default_init(self.final_fc_init_scale))
+@@ -348,13 +373,16 @@
+     state_encoder: nn.Module = None
+     goal_encoder: nn.Module = None
+ 
++    residual_depth: int = 0
++
+     def setup(self):
+         mlp_module = MLP
+         if self.ensemble:
+             mlp_module = ensemblize(mlp_module, 2)
+ 
+-        self.phi = mlp_module((*self.hidden_dims, self.latent_dim), activate_final=False, layer_norm=self.layer_norm)
+-        self.psi = mlp_module((*self.hidden_dims, self.latent_dim), activate_final=False, layer_norm=self.layer_norm)
++        dims = (*self.hidden_dims, self.latent_dim)
++        self.phi = mlp_module(dims, layer_norm=self.layer_norm, residual_depth=self.residual_depth)
++        self.psi = mlp_module(dims, layer_norm=self.layer_norm, residual_depth=self.residual_depth)
+ 
+     def __call__(self, observations, goals, actions=None, info=False):
+         """Return the value/critic function.

@@ -4,11 +4,12 @@ from pathlib import Path
 
 import matplotlib
 
-from run import DEPTHS, ENV_NAME, PILOT_DEPTHS, PILOT_STEPS
+from run import DEPTHS, ENV_NAME, OGBENCH_DEPTHS, OGBENCH_EVAL_STEPS, PILOT_DEPTHS, PILOT_STEPS
 
 
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+from matplotlib.ticker import PercentFormatter
 
 
 def run_dir(root, critics, depth):
@@ -34,13 +35,22 @@ def load_curve(root, critics, depth, expected_steps):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Plot the short pilot or the full depth sweep.')
+    parser = argparse.ArgumentParser(description='Plot the OGBench 200k experiment, short pilot or full depth sweep.')
     parser.add_argument('results_dir', type=Path)
-    parser.add_argument('--pilot', action='store_true')
+    method = parser.add_mutually_exclusive_group()
+    method.add_argument('--pilot', action='store_true')
+    method.add_argument('--ogbench', action='store_true')
+    parser.add_argument('--depths', choices=OGBENCH_DEPTHS, type=int, nargs='+',
+                        help='Select OGBench jobs to plot, with 0 denoting the baseline.')
     args = parser.parse_args()
-    kinds = (1,) if args.pilot else (1, 2)
-    depths = PILOT_DEPTHS if args.pilot else DEPTHS
-    expected = PILOT_STEPS if args.pilot else (1, *range(100_000, 1_000_001, 100_000))
+    if args.depths and (not args.ogbench or len(set(args.depths)) != len(args.depths)):
+        parser.error('--depths requires --ogbench and distinct values')
+    if args.ogbench:
+        kinds, depths, expected = (2,), args.depths or OGBENCH_DEPTHS, OGBENCH_EVAL_STEPS
+    elif args.pilot:
+        kinds, depths, expected = (1,), PILOT_DEPTHS, PILOT_STEPS
+    else:
+        kinds, depths, expected = (1, 2), DEPTHS, (1, *range(100_000, 1_000_001, 100_000))
     try:
         curves = {(k, d): load_curve(args.results_dir, k, d, expected) for k in kinds for d in depths}
     except (ValueError, KeyError, OSError) as exc:
@@ -50,12 +60,21 @@ def main():
                                layout='constrained', squeeze=False)
     axes = axes[0]
     colors = plt.get_cmap('cividis')
-    for k, ax in enumerate(axes, start=1):
+    upper = min(1.0, max(0.2, 1.1 * max(max(values) for _, values in curves.values()))) if args.ogbench else 1.0
+    for k, ax in zip(kinds, axes):
         for index, depth in enumerate(depths):
             steps, successes = curves[k, depth]
-            ax.plot(steps, successes, color=colors(0.15 + index * 0.2), label=f'Depth {depth}')
+            if args.ogbench:
+                label = f'+{depth} residual layers' if depth else 'Original MLP'
+            else:
+                label = f'Depth {depth}'
+            ax.plot(steps, successes, color=colors(0.15 + index * 0.2), label=label)
         title = 'Scaling CRL (1 critic, no BC)' if k == 1 else 'OGBench CRL (2 critics, DDPG+BC)'
-        ax.set(title=title, xlabel='Gradient updates', ylim=(0, 1))
+        if args.ogbench:
+            title = 'OGBench CRL · 200k updates'
+        ax.set(title=title, xlabel='Gradient updates', ylim=(0, upper))
+        if args.ogbench:
+            ax.yaxis.set_major_formatter(PercentFormatter(xmax=1.0))
         ax.ticklabel_format(style='plain', axis='x')
         ax.grid(alpha=0.25)
     axes[0].set_ylabel('Mean success across 5 goals')

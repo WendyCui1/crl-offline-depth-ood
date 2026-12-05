@@ -9,10 +9,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 IMPLS = ROOT / '.ogbench' / 'impls'
+OGBENCH_IMPLS = ROOT / '.ogbench-200k' / 'impls'
 ENV_NAME = 'antmaze-giant-navigate-v0'
 DEPTHS = (4, 8, 16, 32, 64)
 PILOT_DEPTHS = (4, 64)
 PILOT_STEPS = (50_000, 100_000, 150_000, 200_000)
+OGBENCH_DEPTHS = (0, 4, 16, 64)
+OGBENCH_EVAL_STEPS = (1, 100_000, 200_000)
 
 
 def training_command(critics, depth, output, smoke, pilot=False):
@@ -45,21 +48,43 @@ def training_command(critics, depth, output, smoke, pilot=False):
     ]
 
 
+def ogbench_training_command(depth, output, smoke):
+    architecture = [f'--agent.residual_depth={depth}'] if depth else []
+    budget = ['--train_steps=200000', '--save_interval=200000', '--eval_episodes=50']
+    if smoke:
+        budget = ['--train_steps=2', '--eval_interval=2', '--log_interval=2', '--save_interval=2',
+                  '--eval_tasks=1', '--eval_episodes=1', '--agent.batch_size=16']
+    return [
+        sys.executable, '-u', 'main.py', f'--env_name={ENV_NAME}', '--seed=0',
+        '--agent=agents/crl.py', '--agent.alpha=0.1', '--agent.discount=0.995', *architecture,
+        f'--run_group=k2-d{depth}', f'--save_dir={output}', '--video_episodes=0', *budget,
+    ]
+
+
 def main():
     parser = argparse.ArgumentParser(description='Run Scaling CRL (1 critic) or OGBench CRL (2 critics).')
-    parser.add_argument('--critics', choices=(1, 2), type=int, required=True)
-    parser.add_argument('--depths', choices=DEPTHS, type=int, nargs='+')
+    parser.add_argument('--critics', choices=(1, 2), type=int)
+    parser.add_argument('--depths', choices=(0, *DEPTHS), type=int, nargs='+')
     parser.add_argument('--gpus', help='Comma-separated CUDA GPU identifiers, one for each depth.')
     parser.add_argument('--dataset-dir', type=Path, default=Path.home() / '.ogbench' / 'data')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--plan', action='store_true', help='Print the commands without creating output or running them.')
     parser.add_argument('--smoke', action='store_true', help='Run two updates with minimal evaluation.')
-    parser.add_argument('--pilot', action='store_true', help='Run the no-BC depth 4/64 comparison for 200k updates.')
+    method = parser.add_mutually_exclusive_group()
+    method.add_argument('--pilot', action='store_true', help='Run the no-BC depth 4/64 comparison for 200k updates.')
+    method.add_argument('--ogbench', action='store_true',
+                        help='Run OGBench CRL for 200k updates (original MLP by default).')
     parser.add_argument('--cpu', action='store_true', help='Use CPU for a single smoke-test job.')
     args = parser.parse_args()
-    depths = args.depths or (PILOT_DEPTHS if args.pilot else DEPTHS)
-    if args.pilot and (args.critics != 1 or not set(depths).issubset(PILOT_DEPTHS)):
-        parser.error('--pilot uses --critics 1 and depths 4 and/or 64')
+    allowed_depths = OGBENCH_DEPTHS if args.ogbench else PILOT_DEPTHS if args.pilot else DEPTHS
+    depths = args.depths or ((0,) if args.ogbench else allowed_depths)
+    if not set(depths).issubset(allowed_depths):
+        parser.error(f'allowed depths in this mode are {allowed_depths}')
+    critics = 2 if args.ogbench else args.critics
+    if args.ogbench and args.critics not in (None, 2):
+        parser.error('--ogbench uses two critics')
+    if critics is None or (args.pilot and critics != 1):
+        parser.error('specify --critics 1 or 2, or use --ogbench; --pilot uses --critics 1')
 
     if len(set(depths)) != len(depths):
         parser.error('--depths must not contain duplicates')
@@ -70,13 +95,19 @@ def main():
                          or any(not gpu or gpu != gpu.strip() for gpu in gpu_ids)):
         parser.error('provide at least one distinct GPU identifier for each requested depth')
 
-    mode = 'smoke' if args.smoke else 'pilot' if args.pilot else 'full'
+    mode = 'ogbench-200k' if args.ogbench else 'pilot' if args.pilot else 'full'
+    if args.smoke:
+        mode = 'ogbench-smoke' if args.ogbench else 'smoke'
     output_root = (args.output or ROOT / 'runs' / mode).resolve()
     dataset_dir = args.dataset_dir.expanduser().resolve()
+    impls = OGBENCH_IMPLS if args.ogbench else IMPLS
     jobs = []
     for index, depth in enumerate(depths):
-        output = output_root / f'k{args.critics}-d{depth}'
-        command = training_command(args.critics, depth, output, args.smoke, args.pilot)
+        output = output_root / f'k{critics}-d{depth}'
+        if args.ogbench:
+            command = ogbench_training_command(depth, output, args.smoke)
+        else:
+            command = training_command(critics, depth, output, args.smoke, args.pilot)
         settings = {
             'JAX_PLATFORMS': 'cpu' if args.cpu else 'cuda,cpu',
             'WANDB_MODE': 'disabled',
@@ -90,8 +121,9 @@ def main():
     if args.plan:
         return 0
 
-    if not (IMPLS / 'main.py').is_file():
-        parser.error('prepare OGBench first with bash scripts/prepare.sh')
+    if not (impls / 'main.py').is_file():
+        setup = 'bash scripts/prepare.sh --ogbench' if args.ogbench else 'bash scripts/prepare.sh'
+        parser.error(f'prepare OGBench first with {setup}')
     for name in (f'{ENV_NAME}.npz', f'{ENV_NAME}-val.npz'):
         if not (dataset_dir / name).is_file():
             parser.error(f'Missing dataset {dataset_dir / name}. Stage the train and validation files before launching.')
@@ -105,7 +137,7 @@ def main():
             output.mkdir(parents=True)
             (output / 'command.json').write_text(json.dumps({'env': settings, 'argv': command}, indent=2) + '\n')
             with (output / 'console.log').open('w') as log:
-                process = subprocess.Popen(command, cwd=IMPLS, env={**os.environ, **settings},
+                process = subprocess.Popen(command, cwd=impls, env={**os.environ, **settings},
                                            stdout=log, stderr=subprocess.STDOUT)
             processes.append((output, process))
 
