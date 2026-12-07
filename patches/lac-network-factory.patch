@@ -1,0 +1,59 @@
+--- a/agents/lac.py
++++ b/agents/lac.py
+@@ -253,7 +253,7 @@
+     # -------------------------------------------------------------- factory
+ 
+     @classmethod
+-    def create(cls, seed, ex_observations, ex_actions, config):
++    def create(cls, seed, ex_observations, ex_actions, config, *, actor_def=None, critic_def=None):
+         rng = jax.random.PRNGKey(seed)
+         rng, init_rng = jax.random.split(rng, 2)
+ 
+@@ -276,29 +276,24 @@
+             encoders['actor'] = encoder_module()
+             encoders['target_actor'] = encoder_module()  
+ 
+-        # ---- critic: ResMLP ------------------------------------------
+-        critic_def = ResMLPValue(
+-            num_ensembles=config['num_qs'],
+-            encoder=encoders.get('critic'),
+-            num_atoms=config['num_atoms'],
+-            embed_dim=config['critic_embed_dim'],
+-            num_layers=config['critic_num_layers'],
+-            sub_layers=config['critic_sub_layers'],
+-        )
+-
+-
+-
+-
+-        actor_def = DeterministicActor(
+-            width=config['actor_width'],
+-            depth=config['actor_depth'],
+-            action_dim=full_action_dim,
+-            layer_norm=config['actor_layer_norm'],
+-            encoder=encoders.get('actor'),
+-        )
+-
+-
+-
++        if critic_def is None:
++            critic_def = ResMLPValue(
++                num_ensembles=config['num_qs'],
++                encoder=encoders.get('critic'),
++                num_atoms=config['num_atoms'],
++                embed_dim=config['critic_embed_dim'],
++                num_layers=config['critic_num_layers'],
++                sub_layers=config['critic_sub_layers'],
++            )
++
++        if actor_def is None:
++            actor_def = DeterministicActor(
++                width=config['actor_width'],
++                depth=config['actor_depth'],
++                action_dim=full_action_dim,
++                layer_norm=config['actor_layer_norm'],
++                encoder=encoders.get('actor'),
++            )
+ 
+         network_info = dict(
+                 actor=(actor_def, (ex_observations,)),

@@ -1,0 +1,12 @@
+--- a/utils/resmlp_value.py
++++ b/utils/resmlp_value.py
+@@ -111,6 +111,9 @@ def _make_scanned_blocks(hidden_dim: int, sub_layers: int,
+         split_rngs={'params': True},
+         length=num_blocks,
+         unroll=unroll,
++        # All residual parameters are scanned. Skip the broadcast check that
++        # calls a newer JAX API than the one pinned in this experiment.
++        check_constancy_invariants=False,
+     )
+ 
+     return Scanned(

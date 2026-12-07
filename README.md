@@ -10,6 +10,10 @@
 
 在同一套 OGBench 设置上，新增 4、16、64 层均可比较 2 与 5 个 critic。可以复用已完成的 K=2 结果，并用保存的 checkpoint 检查两组对低支持动作的排序差异。 [Critic 数量对照](experiments/05-ogbench-critic-count.md)
 
+## LAC 与 Scale CRL 深度对照
+
+在同一 AntMaze 数据上比较已有 Scale CRL 基线、纯 LAC-L 和 Scale CRL + LAC，均取 4 与 64 层残差深度。两组新实验各策略训练 20 万步，支持同机多卡测速和按五个任务汇总。 [设置、内网命令和结果汇总](experiments/06-lac-depth.md)
+
 ## 初步实验 1 · 复现图 18 左图
 
 在 OGBench 的 `antmaze-giant-navigate-v0` 上，使用 Wang 等人生成图 18 的原始离线 CRL 代码和配置，比较深度 **4、8、16、32、64** 在图示 **0–100 万步**内的成功率。每个深度沿用作者对应的配置和种子，不调整超参数。复现基线用于确认深度与成功率的关系。检验 OOD 假设还需要测量动作价值高估，并观察抑制高估后深层与浅层模型的成功率差距是否缩小。 [论文附录 A.8](https://arxiv.org/html/2503.14858v5)
