@@ -52,7 +52,8 @@ def sample_tasks(samplers, goals, batch_size):
 
 
 def run_folder(root, method, depth, task):
-    return root / f'{method}-d{depth}' / (f'task{task}' if task is not None else 'shared')
+    depth_label = 'scale-lac-critic' if method == 'scale-lac' else method
+    return root / f'{depth_label}-d{depth}' / (f'task{task}' if task is not None else 'shared')
 
 
 def evaluate(agent, env, task, episodes, goal):
@@ -133,12 +134,11 @@ def train(args):
         example_obs = raw['observations'][0]
         example_action = raw['actions'][0]
         if args.method == 'scale-lac':
-            from lac_scale_networks import ScaleLACActor, ScaleLACCritic
-            actor = ScaleLACActor(example_action.size, args.depth)
+            from lac_scale_networks import ScaleLACCritic
             critic = ScaleLACCritic(args.depth, config.num_atoms)
             example_obs = condition_observations(example_obs, goals[0])
             sampler = partial(sample_tasks, samplers, goals)
-            network_overrides = dict(actor_def=actor, critic_def=critic)
+            network_overrides = dict(critic_def=critic)
         else:
             sampler = samplers[0]
             network_overrides = {}

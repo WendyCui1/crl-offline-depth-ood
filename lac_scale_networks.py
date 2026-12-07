@@ -19,16 +19,6 @@ HIDDEN_DIMS = (512, 512, 512)
 LATENT_DIM = 512
 
 
-class ScaleLACActor(nn.Module):
-    action_dim: int
-    depth: int
-
-    @nn.compact
-    def __call__(self, observations):
-        hidden = _scale.MLP(HIDDEN_DIMS, activate_final=True, residual_depth=self.depth)(observations)
-        return nn.Dense(self.action_dim, kernel_init=_scale.default_init(1e-2))(hidden)
-
-
 class ScaleLACCritic(nn.Module):
     depth: int
     num_atoms: int

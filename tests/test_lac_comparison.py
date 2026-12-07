@@ -65,7 +65,8 @@ class LACComparisonTest(unittest.TestCase):
                 for depth in (4, 64):
                     for task in range(1, 6):
                         name = f'task{task}' if method == 'lac' else 'shared'
-                        folder = root / f'{method}-d{depth}' / name
+                        prefix = 'scale-lac-critic' if method == 'scale-lac' else method
+                        folder = root / f'{prefix}-d{depth}' / name
                         folder.mkdir(parents=True, exist_ok=True)
                         with (folder / 'eval.csv').open('a') as stream:
                             if stream.tell() == 0:
