@@ -1,0 +1,60 @@
+diff --git a/impls/agents/crl.py b/impls/agents/crl.py
+--- a/impls/agents/crl.py
++++ b/impls/agents/crl.py
+@@ -108,8 +108,11 @@
+                 q_actions = jnp.clip(dist.mode(), -1, 1)
+             else:
+                 q_actions = jnp.clip(dist.sample(seed=rng), -1, 1)
+-            q1, q2 = self.network.select('critic')(batch['observations'], batch['actor_goals'], q_actions)
+-            q = jnp.minimum(q1, q2)
++            critic_scores = self.network.select('critic')(batch['observations'], batch['actor_goals'], q_actions)
++            if self.config.get('num_critics', 2) == 2:
++                q = jnp.minimum(*critic_scores)
++            else:
++                q = jnp.min(critic_scores, axis=0)
+ 
+             # Normalize Q values by the absolute mean to make the loss scale invariant.
+             q_loss = -q.mean() / jax.lax.stop_gradient(jnp.abs(q).mean() + 1e-6)
+@@ -200,6 +203,9 @@
+             ex_actions: Example batch of actions. In discrete-action MDPs, this should contain the maximum action value.
+             config: Configuration dictionary.
+         """
++        num_critics = config.get('num_critics', 2)
++        if num_critics < 2 or (num_critics != 2 and (config['discrete'] or config['actor_loss'] != 'ddpgbc')):
++            raise ValueError('Nonstandard critic counts require continuous DDPG+BC and at least two critics')
+         residual_depth = config.get('residual_depth', 0)
+         if residual_depth < 0 or residual_depth % 4:
+             raise ValueError('residual_depth must be zero or a positive multiple of four')
+@@ -243,6 +249,7 @@
+                 latent_dim=config['latent_dim'],
+                 layer_norm=config['layer_norm'],
+                 ensemble=True,
++                ensemble_size=num_critics,
+                 value_exp=False,
+                 residual_depth=residual_depth,
+                 state_encoder=encoders.get('critic_state'),
+@@ -303,6 +310,7 @@
+             agent_name='crl',  # Agent name.
+             lr=3e-4,  # Learning rate.
+             batch_size=1024,  # Batch size.
++            num_critics=2,  # Number of independently parameterized critics.
+             actor_hidden_dims=(512, 512, 512),  # Actor network hidden dimensions.
+             value_hidden_dims=(512, 512, 512),  # Value network hidden dimensions.
+             latent_dim=512,  # Latent dimension for phi and psi.
+diff --git a/impls/utils/networks.py b/impls/utils/networks.py
+--- a/impls/utils/networks.py
++++ b/impls/utils/networks.py
+@@ -374,11 +374,12 @@
+     goal_encoder: nn.Module = None
+ 
+     residual_depth: int = 0
++    ensemble_size: int = 2
+ 
+     def setup(self):
+         mlp_module = MLP
+         if self.ensemble:
+-            mlp_module = ensemblize(mlp_module, 2)
++            mlp_module = ensemblize(mlp_module, self.ensemble_size)
+ 
+         dims = (*self.hidden_dims, self.latent_dim)
+         self.phi = mlp_module(dims, layer_norm=self.layer_norm, residual_depth=self.residual_depth)

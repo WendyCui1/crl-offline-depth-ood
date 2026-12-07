@@ -14,7 +14,9 @@ ENV_NAME = 'antmaze-giant-navigate-v0'
 DEPTHS = (4, 8, 16, 32, 64)
 PILOT_DEPTHS = (4, 64)
 PILOT_STEPS = (50_000, 100_000, 150_000, 200_000)
-OGBENCH_DEPTHS = (0, 4, 16, 64)
+OGBENCH_CRITICS = (2, 5)
+OGBENCH_RESIDUAL_DEPTHS = (4, 16, 64)
+OGBENCH_DEPTHS = (0, *OGBENCH_RESIDUAL_DEPTHS)
 OGBENCH_EVAL_STEPS = (1, 100_000, 200_000)
 
 
@@ -48,7 +50,7 @@ def training_command(critics, depth, output, smoke, pilot=False):
     ]
 
 
-def ogbench_training_command(depth, output, smoke, devices_per_job=1, benchmark_updates=0):
+def ogbench_training_command(depth, output, smoke, devices_per_job=1, benchmark_updates=0, critics=2):
     architecture = [f'--agent.residual_depth={depth}'] if depth else []
     budget = ['--train_steps=200000', '--save_interval=200000', '--eval_episodes=50']
     if smoke:
@@ -56,16 +58,17 @@ def ogbench_training_command(depth, output, smoke, devices_per_job=1, benchmark_
                   '--eval_tasks=1', '--eval_episodes=1', '--agent.batch_size=16']
     devices = [f'--data_parallel_devices={devices_per_job}'] if devices_per_job > 1 else []
     benchmark = [f'--benchmark_updates={benchmark_updates}'] if benchmark_updates else []
+    ensemble = [f'--agent.num_critics={critics}'] if critics != 2 else []
     return [
         sys.executable, '-u', 'main.py', f'--env_name={ENV_NAME}', '--seed=0',
-        '--agent=agents/crl.py', '--agent.alpha=0.1', '--agent.discount=0.995', *architecture,
-        f'--run_group=k2-d{depth}', f'--save_dir={output}', '--video_episodes=0', *budget, *devices, *benchmark,
+        '--agent=agents/crl.py', '--agent.alpha=0.1', '--agent.discount=0.995', *architecture, *ensemble,
+        f'--run_group=k{critics}-d{depth}', f'--save_dir={output}', '--video_episodes=0', *budget, *devices, *benchmark,
     ]
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Run Scaling CRL (1 critic) or OGBench CRL (2 critics).')
-    parser.add_argument('--critics', choices=(1, 2), type=int)
+    parser = argparse.ArgumentParser(description='Run Scaling CRL (1 critic) or OGBench CRL (2 or 5 critics).')
+    parser.add_argument('--critics', choices=(1, *OGBENCH_CRITICS), type=int)
     parser.add_argument('--depths', choices=(0, *DEPTHS), type=int, nargs='+')
     parser.add_argument('--gpus', help='Comma-separated CUDA GPU identifiers, grouped in job order.')
     parser.add_argument('--devices-per-job', type=int, default=1,
@@ -82,15 +85,19 @@ def main():
                         help='Run OGBench CRL for 200k updates (original MLP by default).')
     parser.add_argument('--cpu', action='store_true', help='Use CPU for a single smoke-test job.')
     args = parser.parse_args()
+    critics = (args.critics or 2) if args.ogbench else args.critics
+    if args.ogbench and critics not in OGBENCH_CRITICS:
+        parser.error('--ogbench uses 2 or 5 critics')
+    if not args.ogbench and (critics not in (1, 2) or (args.pilot and critics != 1)):
+        parser.error('specify --critics 1 or 2, or use --ogbench; --pilot uses --critics 1')
     allowed_depths = OGBENCH_DEPTHS if args.ogbench else PILOT_DEPTHS if args.pilot else DEPTHS
-    depths = args.depths or ((0,) if args.ogbench else allowed_depths)
+    if args.ogbench:
+        default_depths = OGBENCH_RESIDUAL_DEPTHS if critics == 5 else (0,)
+    else:
+        default_depths = allowed_depths
+    depths = args.depths or default_depths
     if not set(depths).issubset(allowed_depths):
         parser.error(f'allowed depths in this mode are {allowed_depths}')
-    critics = 2 if args.ogbench else args.critics
-    if args.ogbench and args.critics not in (None, 2):
-        parser.error('--ogbench uses two critics')
-    if critics is None or (args.pilot and critics != 1):
-        parser.error('specify --critics 1 or 2, or use --ogbench; --pilot uses --critics 1')
     if args.devices_per_job < 1 or args.benchmark_updates < 0:
         parser.error('--devices-per-job must be positive and --benchmark-updates must be nonnegative')
     if not args.ogbench and (args.devices_per_job != 1 or args.benchmark_updates):
@@ -120,7 +127,8 @@ def main():
     for index, depth in enumerate(depths):
         output = output_root / f'k{critics}-d{depth}'
         if args.ogbench:
-            command = ogbench_training_command(depth, output, args.smoke, args.devices_per_job, args.benchmark_updates)
+            command = ogbench_training_command(depth, output, args.smoke, args.devices_per_job,
+                                              args.benchmark_updates, critics)
         else:
             command = training_command(critics, depth, output, args.smoke, args.pilot)
         settings = {
@@ -141,6 +149,8 @@ def main():
         setup = 'bash scripts/prepare.sh --ogbench' if args.ogbench else 'bash scripts/prepare.sh'
         parser.error(f'prepare OGBench first with {setup}')
     if (args.devices_per_job > 1 or args.benchmark_updates) and 'data_parallel_devices' not in (impls / 'main.py').read_text():
+        parser.error('refresh the prepared OGBench source with bash scripts/prepare.sh --ogbench')
+    if critics == 5 and 'num_critics' not in (impls / 'agents' / 'crl.py').read_text():
         parser.error('refresh the prepared OGBench source with bash scripts/prepare.sh --ogbench')
     for name in (f'{ENV_NAME}.npz', f'{ENV_NAME}-val.npz'):
         if not (dataset_dir / name).is_file():
